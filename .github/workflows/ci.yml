@@ -42,12 +42,13 @@ jobs:
           sudo apt-get install -y -qq openssh-server >/dev/null
           sudo systemctl start ssh
 
-      - name: Setup, adopt, deploy over SSH, roll back, rotate the key
+      - name: Setup, adopt, deploy over SSH, roll back, rotate the key, crash loops
         run: sudo CI=true sh infra/deploy-host.test.sh
 
       # The deploy action itself, against the host the test above left: a new
       # version (download, checksum, upload, activate) and a broken one (rolled
-      # back, the step fails). A stand-in gh serves the release from disk.
+      # back, the step fails and says the host rolled back). A stand-in gh
+      # serves the release from disk.
       - name: A host and a release for the deploy action
         id: prep
         run: |
@@ -119,8 +120,10 @@ jobs:
       - name: It is live
         env:
           RESULT: ${{ steps.up.outputs.result }}
+          ROLLED_BACK: ${{ steps.up.outputs.rolled-back }}
         run: |
           test "$RESULT" = success
+          test "$ROLLED_BACK" = false
           curl -fsS http://127.0.0.1:18080/healthz | grep -q '"version":"0.1.0"'
           test "$(readlink /srv/fakesvc/current)" = /srv/fakesvc/releases/v0.1.0
 
@@ -140,9 +143,11 @@ jobs:
         env:
           OUTCOME: ${{ steps.broken.outcome }}
           RESULT: ${{ steps.broken.outputs.result }}
+          ROLLED_BACK: ${{ steps.broken.outputs.rolled-back }}
         run: |
           test "$OUTCOME" = failure
           test "$RESULT" = failure
+          test "$ROLLED_BACK" = true
           curl -fsS http://127.0.0.1:18080/healthz | grep -q '"version":"0.1.0"'
           test "$(readlink /srv/fakesvc/current)" = /srv/fakesvc/releases/v0.1.0
 
@@ -164,8 +169,10 @@ jobs:
       - name: It was refused, and nothing reached the host
         env:
           OUTCOME: ${{ steps.gated.outcome }}
+          ROLLED_BACK: ${{ steps.gated.outputs.rolled-back }}
         run: |
           test "$OUTCOME" = failure
+          test "$ROLLED_BACK" = false
           test ! -e /srv/fakesvc/releases/v0.1.2
           test "$(readlink /srv/fakesvc/current)" = /srv/fakesvc/releases/v0.1.0
 
@@ -215,3 +222,33 @@ jobs:
 
       - name: Rolled back to v0.1.2
         run: curl -fsS http://127.0.0.1:18080/healthz | grep -q '"version":"0.1.2"'
+
+      # Last, because it leaves the host unhealthy: the release the rollback
+      # goes back to is broken too, so the host did not roll back to a working
+      # version and the step must not say it did.
+      - name: Break the live release on disk
+        run: sudo touch /srv/fakesvc/releases/v0.1.2/broken
+
+      - name: Deploy a broken version onto a broken live release
+        id: stuck
+        continue-on-error: true
+        uses: ./deploy
+        with:
+          service: fakesvc
+          version: v0.1.1
+          asset: fakesvc.tar.gz
+          host: 127.0.0.1
+          known-hosts: ${{ steps.prep.outputs.known_hosts }}
+          ssh-key: ${{ steps.prep.outputs.key }}
+
+      - name: It failed, and does not count as rolled back
+        env:
+          OUTCOME: ${{ steps.stuck.outcome }}
+          RESULT: ${{ steps.stuck.outputs.result }}
+          ROLLED_BACK: ${{ steps.stuck.outputs.rolled-back }}
+        run: |
+          test "$OUTCOME" = failure
+          test "$RESULT" = failure
+          test "$ROLLED_BACK" = false
+          test "$(readlink /srv/fakesvc/current)" = /srv/fakesvc/releases/v0.1.2
+          grep -qx 'ROLLBACK UNHEALTHY: v0.1.2 did not come back either' "$RUNNER_TEMP/deploy-activate.out"
