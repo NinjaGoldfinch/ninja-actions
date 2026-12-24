@@ -8,6 +8,10 @@ reaches all three.
 Workflows reference `NinjaGoldfinch/ninja-actions/<action>@v1`. `v1` is a
 moving tag: after a change, move it (`git tag -f v1 && git push -f origin v1`).
 
+Moving `v1` updates the actions, not the hosts. `ninja-deploy` is a copy of
+`infra/deploy.sh` on each deploy host, and a host keeps the copy it has until
+`infra/deploy-host-setup.sh` is run there again, with that host's own `--env`.
+
 | Path | What |
 |---|---|
 | `test-report/` | Composite action. Checks a test run left `reports/junit.xml` and `reports/coverage.xml` (Cobertura), writes a summary to the job page, uploads both as the `test-reports` artifact. |
@@ -42,6 +46,34 @@ repository's service, and only through the commands above. Releases live in
 `/srv/<service>/releases/<version>/`, `current` points at the live one, and
 `/srv/<service>/shared/` holds what outlives a release. Rollback is deploying
 an older version that is still on disk; the last five are kept.
+
+Activating a release restarts the unit and polls its health URL. A release
+that does not become healthy is rolled back: `current` points at the previous
+release again, the unit is restarted, and the deploy fails. How long that
+takes depends on what the unit is doing:
+
+- A slow start keeps one process running, so it gets the whole health wait
+  (`--health-wait`, below).
+- A crash loop does not. The wait ends as soon as systemd has restarted the
+  unit 5 times since the wait began, or has reported it `failed` or `inactive`
+  on 3 polls in a row (it has stopped trying). The log then says why, for
+  example `crash loop: riot-proxy.service restarted 5 times in 11 s, giving up`.
+  A release that exits a few times and then comes up still goes live.
+- If the unit cannot be read (`systemctl show` fails), only the health wait
+  counts, as before.
+
+The wait after a rollback follows the same rules. A restart that systemd
+refuses, as it can right after a crash loop, is tried again for about 20
+seconds.
+
+When the host rolled back and the previous version is healthy again, the
+deploy action sets its `rolled-back` output to `true` and adds an error
+annotation titled `ninja-deploy rolled back` to the failed job, next to the
+usual `deploy of ... failed` one; the ninja-admin hub shows such a run as
+rolled back. A deploy that failed any other way (refused by the gate, a
+download, checksum, upload or SSH failure, no previous release, or a previous
+release that did not come back either) is a plain failure with `rolled-back`
+at `false`.
 
 ### Deploying
 
@@ -260,7 +292,9 @@ A service whose boot can take long (a database migration, a large cache to
 load) needs `--health-wait <seconds>` covering its slowest boot (default 30).
 If the wait runs out after a forward-only migration has already applied,
 the automatic rollback starts the previous release on a database it may
-refuse, so err on the long side.
+refuse, so err on the long side. A long wait no longer delays the rollback
+of a crash loop: a release that exits at every start is given up on after
+its fifth restart, however long the wait is.
 
 `--smoke-urls '<url> <url>'` adds pages the release must serve (2xx, three
 tries) once its health check passes, or the deploy rolls back as if it were

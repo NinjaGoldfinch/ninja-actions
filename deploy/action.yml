@@ -4,8 +4,11 @@ description: >
   (ninja-deploy): download the release asset and check it against the
   release's checksums, upload it unless the host already has that version,
   then activate it. Activation health-checks the service and rolls back on
-  failure, which fails this step. Rolling back on purpose is deploying an
-  older version that is still on disk: it skips the upload.
+  failure, which fails this step; if the host then runs the previous version
+  again, healthy, the step says so in an error annotation titled
+  "ninja-deploy rolled back" and in the rolled-back output. Rolling back on
+  purpose is deploying an older version that is still on disk: it skips the
+  upload.
   Optionally it refuses a version whose commit lacks a passing status (for
   example staging/smoke before prod), and marks the commit once deployed.
 
@@ -58,6 +61,12 @@ outputs:
   result:
     description: success or failure
     value: ${{ steps.deploy.outputs.result }}
+  rolled-back:
+    description: >
+      true if activation failed and the host rolled back to the previous
+      version, which is healthy; false otherwise, also when the deploy failed
+      for another reason or the previous version did not come back.
+    value: ${{ steps.deploy.outputs.rolled-back }}
 
 runs:
   using: composite
@@ -83,6 +92,8 @@ runs:
         set -u -o pipefail
         set +e
         key=$RUNNER_TEMP/deploy-key kh=$RUNNER_TEMP/deploy-known-hosts log=$RUNNER_TEMP/deploy.log
+        activation=$RUNNER_TEMP/deploy-activate.out
+        rm -f "$activation"
         (umask 077; printf '%s\n' "$SSH_KEY" > "$key"; printf '%s\n' "$KNOWN_HOSTS" > "$kh")
         trap 'rm -f "$key" "$kh"' EXIT
         remote() {
@@ -137,20 +148,44 @@ runs:
             ;;
           *) echo "::error::cannot reach $DEPLOY_USER@$HOST"; return 1 ;;
           esac
-          remote activate "$VERSION" || return 1
+          # What activate prints is also kept on its own: it alone says whether the
+          # host rolled back. tee keeps it streaming; the status is that of ssh.
+          # 3 tells a failed activation from the failures above.
+          remote activate "$VERSION" | tee "$activation"
+          [ "${PIPESTATUS[0]}" = 0 ] || return 3
           # The release is live; failing to record that must not read as a failed deploy.
           mark || echo "::warning::$SERVICE $VERSION is live, but setting $SET_STATUS failed"
         }
 
         deploy 2>&1 | tee "$log"
         status=${PIPESTATUS[0]}
+
+        # The host rolled back if activate failed and the last line it printed is
+        # ninja-deploy's `rolled back to <version>`, whole. Not a search of the
+        # log, which also holds the break-glass reason and the service's journal.
+        # Without a previous release, or when that one is unhealthy too, the last
+        # line is another one.
+        rolled_back=false previous=
+        if [ "$status" = 3 ]; then
+          status=1
+          last=$(tail -n 1 "$activation")
+          rolled='^rolled back to (v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?)$'
+          if [[ $last =~ $rolled ]]; then
+            rolled_back=true previous=${BASH_REMATCH[1]}
+          fi
+        fi
         result=$([ "$status" = 0 ] && echo success || echo failure)
         echo "result=$result" >> "$GITHUB_OUTPUT"
+        echo "rolled-back=$rolled_back" >> "$GITHUB_OUTPUT"
 
         {
           echo "## Deploy $SERVICE $VERSION: $result"
           echo
           echo "Host \`$HOST\`, $(( $(date +%s) - started )) s."
+          if [ "$rolled_back" = true ]; then
+            echo
+            echo "The host rolled back to \`$previous\`, which is healthy."
+          fi
           if [ -n "$REQUIRE_STATUS" ] && [ -n "$UNVERIFIED_REASON" ]; then
             echo
             echo "> [!WARNING]"
@@ -162,4 +197,8 @@ runs:
           echo '```'
         } >> "$GITHUB_STEP_SUMMARY"
         [ "$status" = 0 ] || echo "::error::deploy of $SERVICE $VERSION failed; see the log above"
+        # The ninja-admin hub shows a run as rolled back for exactly this title.
+        if [ "$rolled_back" = true ]; then
+          echo "::error title=ninja-deploy rolled back::deploy of $SERVICE $VERSION failed; the host rolled back to $previous"
+        fi
         exit "$status"

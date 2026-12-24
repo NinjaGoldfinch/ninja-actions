@@ -7,7 +7,8 @@
 # A fake service stands in for a real one: a shell script serving
 # {"version": ...} from the version.json next to it (0.0.1 when there is none,
 # 0.0.0 when the release holds a file named `broken`). Started with the
-# argument `broken`, it exits at once.
+# argument `broken`, or from a release that holds a file named `crash`, it
+# exits at once.
 set -eu
 
 if [ "$(id -u)" -ne 0 ] || [ "${CI:-}" != true ]; then
@@ -24,6 +25,7 @@ cat > /usr/local/bin/fakesvc <<'EOF'
 #!/bin/sh
 [ "${1:-}" = broken ] && exit 1
 d=$(dirname "$(readlink -f "$0")")
+[ -e "$d/crash" ] && exit 1
 v=$(sed -n 's/.*"version" *: *"v\{0,1\}\([^"]*\)".*/\1/p' "$d/version.json" 2>/dev/null || true)
 [ -n "$v" ] || v=0.0.1
 [ -e "$d/broken" ] && v=0.0.0
@@ -169,11 +171,11 @@ if [ -e /srv/badweb/current ] || [ -e /srv/badweb/releases/v0.1.0 ]; then fail "
 [ "$(version_on 18083)" = 0.0.1 ] || fail "service not restored after a failed release adopt"
 ok "failed --adopt-release restores the old directory and command"
 
-package() { # <version> [broken]
+package() { # <version> [broken|crash]
     rm -rf "$t/pkg" && mkdir -p "$t/pkg/fakesvc"
     cp /usr/local/bin/fakesvc "$t/pkg/fakesvc/"
     printf '{"version":"%s","commit":"c%s","built_at":"x"}\n' "$1" "$1" > "$t/pkg/fakesvc/version.json"
-    [ $# -gt 1 ] && touch "$t/pkg/fakesvc/broken"
+    [ $# -gt 1 ] && touch "$t/pkg/fakesvc/$2"
     tar -czf "$t/release.tgz" -C "$t/pkg" fakesvc
 }
 
@@ -242,5 +244,45 @@ if add fakesvc --unit fakesvc --health-url http://127.0.0.1:18080/healthz \
 fi
 grep -q "SMOKE_URLS='http://127.0.0.1:18080/healthz " /etc/ninja-deploy/fakesvc.conf || fail "a refused run changed SMOKE_URLS"
 ok "--smoke-urls is written for ninja-deploy, checked, and run on activate"
+
+# A release that exits at every start, under Restart=always, with the health
+# wait at 120 s. ninja-deploy must see that it is not a slow start and put
+# v0.0.2 back long before the wait is over: first when systemd restarts it for
+# ever, then when systemd gives up after its default 5 starts in 10 s, which
+# can also make it refuse the first restarts of the rollback. Reading the unit
+# with `systemctl show` as the deploy user, over SSH, is part of what this proves.
+grep -qx 'HEALTH_WAIT=120' /etc/ninja-deploy/fakesvc.conf || fail "the crash tests need the long health wait"
+package v0.0.4 crash
+remote "$t/key2" upload v0.0.4 < "$t/release.tgz" >/dev/null || fail "upload of the crashing release"
+crash_dropin=/etc/systemd/system/fakesvc.service.d/crash-test.conf
+crash_deploy() { # <case>: activate v0.0.4; it must fail and leave v0.0.2 live and healthy. Sets $out and $took.
+    systemctl daemon-reload
+    started=$(date +%s)
+    out=$(remote "$t/key2" activate v0.0.4 2>&1) && fail "$1: a release that exits at every start was activated: $out"
+    took=$(($(date +%s) - started))
+    echo "$out" | sed "s/^/    $1: /"
+    echo "$out" | grep -q 'giving up$' || fail "$1: no line saying why it gave up"
+    echo "$out" | grep -q '^not healthy after' && fail "$1: a health wait ran out"
+    [ "$(echo "$out" | tail -n 1)" = 'rolled back to v0.0.2' ] || fail "$1: the last line is not the rollback"
+    [ "$(readlink /srv/fakesvc/current)" = /srv/fakesvc/releases/v0.0.2 ] || fail "$1: current is $(readlink /srv/fakesvc/current)"
+    [ "$(version_on 18080)" = 0.0.2 ] || fail "$1: not serving v0.0.2 after the rollback"
+    [ "$took" -lt 60 ] || fail "$1: took $took s, not well under the 120 s health wait"
+}
+
+printf '[Unit]\nStartLimitIntervalSec=0\n[Service]\nRestart=always\nRestartSec=2\n' > "$crash_dropin"
+crash_deploy "crash loop"
+echo "$out" | grep -Eqx 'crash loop: fakesvc.service restarted 5 times in [0-9]+ s, giving up' || fail "crash loop: no crash loop line"
+ok "a crash loop rolls back in $took s of a 120 s health wait"
+
+printf '[Service]\nRestart=always\nRestartSec=100ms\n' > "$crash_dropin"
+crash_deploy "start limit"
+ok "a unit systemd stopped restarting rolls back in $took s of a 120 s health wait"
+
+# The steps after this script in ci.yml use this host: the unit as it was.
+rm -f "$crash_dropin"
+systemctl daemon-reload
+systemctl reset-failed fakesvc.service 2>/dev/null || true
+systemctl show -p Restart --value fakesvc | grep -qx no || fail "the unit's Restart= was not put back"
+[ "$(version_on 18080)" = 0.0.2 ] || fail "not serving v0.0.2 with the unit's own settings back"
 
 echo "all deploy-host tests passed"
